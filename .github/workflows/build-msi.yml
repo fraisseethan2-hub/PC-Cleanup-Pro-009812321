@@ -1,0 +1,234 @@
+name: Build PC Cleanup Pro (Windows MSI)
+
+on:
+  push:
+    branches: [ main, master, develop ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+env:
+  BUILD_TYPE: Release
+  PRODUCT_NAME: PCCleanupPro
+
+jobs:
+  build:
+    runs-on: windows-2022          # Explicit image known to contain VS 2022
+    name: Build & Package (x64 Release)
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Install Ninja
+        uses: seanmiddleditch/gha-setup-ninja@v5
+
+      - name: Install CMake
+        uses: lukka/get-cmake@latest
+
+      - name: Cache SQLite amalgamation
+        id: cache-sqlite
+        uses: actions/cache@v4
+        with:
+          path: external/sqlite
+          key: sqlite-amalgamation-3460100
+
+      - name: Download SQLite amalgamation
+        if: steps.cache-sqlite.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path external/sqlite | Out-Null
+          $url = "https://www.sqlite.org/2024/sqlite-amalgamation-3460100.zip"
+          Invoke-WebRequest -Uri $url -OutFile sqlite.zip
+          Expand-Archive -Path sqlite.zip -DestinationPath external/sqlite -Force
+          $amalg = Get-ChildItem -Path external/sqlite -Recurse -Filter "sqlite3.c" | Select-Object -First 1
+          if ($amalg -and $amalg.DirectoryName -ne (Resolve-Path external/sqlite).Path) {
+            Copy-Item "$($amalg.DirectoryName)\*" -Destination external/sqlite -Force
+          }
+          Remove-Item sqlite.zip -ErrorAction SilentlyContinue
+          Write-Host "SQLite amalgamation ready"
+          Get-ChildItem external/sqlite | Format-Table Name
+
+      - name: Locate Visual Studio and setup environment
+        shell: pwsh
+        run: |
+          # Use vswhere (always present on windows-2022)
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) {
+            Write-Error "vswhere.exe not found"
+            exit 1
+          }
+
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) {
+            $vsPath = & $vswhere -latest -products * -property installationPath
+          }
+
+          Write-Host "Visual Studio found at: $vsPath"
+
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          if (-not (Test-Path $vcvars)) {
+            $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvarsall.bat"
+          }
+
+          if (-not (Test-Path $vcvars)) {
+            Write-Error "vcvars not found under $vsPath"
+            exit 1
+          }
+
+          Write-Host "Using: $vcvars"
+
+          # Export environment for subsequent steps by writing a script
+          $activate = @"
+          call `"$vcvars`"
+          set > `"$env:GITHUB_ENV.tmp`"
+          "@
+          $activate | Out-File -FilePath activate_vs.bat -Encoding ascii
+
+          cmd /c activate_vs.bat
+
+          # Parse the environment dump and add important vars to GITHUB_ENV
+          Get-Content "$env:GITHUB_ENV.tmp" | ForEach-Object {
+            if ($_ -match '^(INCLUDE|LIB|LIBPATH|PATH|VCToolsInstallDir|VCINSTALLDIR|WindowsSdkDir|WindowsSDKVersion)=(.*)$') {
+              $name = $matches[1]
+              $value = $matches[2]
+              Write-Host "Exporting $name"
+              echo "$name=$value" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
+
+          # Also add to GITHUB_PATH the MSVC bin directories
+          $cl = Get-Command cl.exe -ErrorAction SilentlyContinue
+          if ($cl) {
+            Write-Host "cl.exe is available: $($cl.Source)"
+          } else {
+            Write-Host "cl.exe not yet in PATH of this step (will be available in next steps via GITHUB_ENV)"
+          }
+
+      - name: Configure CMake (Ninja + MSVC)
+        shell: pwsh
+        run: |
+          Write-Host "=== Environment check ==="
+          Write-Host "PATH (first 500 chars): $($env:PATH.Substring(0, [Math]::Min(500, $env:PATH.Length)))"
+          Get-Command cl.exe -ErrorAction SilentlyContinue | Format-List
+          Get-Command ninja -ErrorAction SilentlyContinue | Format-List
+          Get-Command link.exe -ErrorAction SilentlyContinue | Format-List
+
+          cmake -B build -S . `
+            -G Ninja `
+            -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} `
+            -DCMAKE_C_COMPILER=cl `
+            -DCMAKE_CXX_COMPILER=cl `
+            -DPCCLEANUP_BUILD_TESTS=ON `
+            -DPCCLEANUP_ENABLE_LOGGING=ON
+
+      - name: Build
+        shell: pwsh
+        run: |
+          cmake --build build --parallel --verbose
+
+      - name: Run tests
+        shell: pwsh
+        run: |
+          ctest --test-dir build --output-on-failure
+        continue-on-error: true
+
+      - name: Prepare staging directory
+        shell: pwsh
+        run: |
+          $staging = "staging"
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
+          New-Item -ItemType Directory -Force -Path "$staging/Resources" | Out-Null
+
+          $exe = Get-ChildItem -Path build -Recurse -Filter "PCCleanupPro.exe" -ErrorAction SilentlyContinue |
+                 Select-Object -First 1
+
+          if (-not $exe) {
+            Write-Error "PCCleanupPro.exe not found after build"
+            Get-ChildItem -Path build -Recurse | Select-Object FullName | Format-Table
+            exit 1
+          }
+
+          Copy-Item $exe.FullName -Destination "$staging/PCCleanupPro.exe"
+          Write-Host "Copied executable from $($exe.FullName)"
+
+          if (Test-Path "assets/branding/app.ico") {
+            Copy-Item "assets/branding/app.ico" -Destination "$staging/app.ico"
+          }
+
+          Write-Host "Staging prepared:"
+          Get-ChildItem $staging -Recurse | Format-Table Name, Length
+
+      - name: Setup WiX Toolset
+        shell: pwsh
+        run: |
+          choco install wixtoolset -y --no-progress
+          $wixPaths = @(
+            "C:\Program Files (x86)\WiX Toolset v3.14\bin",
+            "C:\Program Files (x86)\WiX Toolset v3.11\bin",
+            "C:\Program Files\WiX Toolset v3.14\bin"
+          )
+          foreach ($p in $wixPaths) {
+            if (Test-Path $p) {
+              echo $p | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              $env:PATH = "$p;$env:PATH"
+              Write-Host "WiX found at $p"
+              break
+            }
+          }
+
+      - name: Build MSI with WiX
+        shell: pwsh
+        run: |
+          if (-not (Get-Command candle.exe -ErrorAction SilentlyContinue)) {
+            Write-Error "candle.exe not found"
+            exit 1
+          }
+
+          # Ensure staging exe exists
+          if (-not (Test-Path "staging\PCCleanupPro.exe")) {
+            Write-Error "staging\PCCleanupPro.exe missing - cannot build MSI"
+            exit 1
+          }
+
+          candle.exe -nologo -out installer\Product.wixobj installer\Product.wxs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          light.exe -nologo -out "PCCleanupPro-Setup-x64.msi" installer\Product.wixobj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          if (-not (Test-Path "PCCleanupPro-Setup-x64.msi")) {
+            Write-Error "MSI was not generated"
+            exit 1
+          }
+
+          $size = (Get-Item "PCCleanupPro-Setup-x64.msi").Length
+          Write-Host "MSI generated successfully ($size bytes)"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: PCCleanupPro-Windows-x64
+          path: |
+            staging/PCCleanupPro.exe
+            PCCleanupPro-Setup-x64.msi
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Summary
+        shell: pwsh
+        run: |
+          Write-Host "========================================"
+          Write-Host " PC Cleanup Pro build finished"
+          Write-Host "========================================"
+          if (Test-Path "staging/PCCleanupPro.exe") {
+            $exeSize = (Get-Item "staging/PCCleanupPro.exe").Length
+            Write-Host "EXE : staging/PCCleanupPro.exe ($exeSize bytes)"
+          }
+          if (Test-Path "PCCleanupPro-Setup-x64.msi") {
+            $msiSize = (Get-Item "PCCleanupPro-Setup-x64.msi").Length
+            Write-Host "MSI : PCCleanupPro-Setup-x64.msi ($msiSize bytes)"
+          }

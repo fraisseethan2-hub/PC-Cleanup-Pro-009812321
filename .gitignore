@@ -1,0 +1,48 @@
+# Build
+build/
+staging/
+release/
+out/
+cmake-build-*/
+
+# Visual Studio
+.vs/
+*.user
+*.suo
+*.ncb
+*.sdf
+*.opensdf
+*.VC.db
+*.VC.VC.opendb
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+install_manifest.txt
+compile_commands.json
+
+# Generated
+generated/
+*.wixobj
+*.wixpdb
+
+# SQLite download
+external/
+sqlite.zip
+
+# Logs & user data (never commit)
+*.log
+*.db
+*.db-journal
+*.db-wal
+
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# IDE
+.idea/
+.vscode/
+*.code-workspace
