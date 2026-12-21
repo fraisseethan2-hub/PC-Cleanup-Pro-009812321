@@ -7,6 +7,8 @@
 #include "Core/System/SystemInfo.h"
 #include <d2d1helper.h>
 #include <array>
+#include <windowsx.h>
+#include <cwchar>
 #include <string>
 
 namespace PCCleanupPro {
